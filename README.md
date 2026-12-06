@@ -17,19 +17,40 @@ python3 -I scripts/spec_tests.py
 
 # HTTP 端到端重放（先启动服务）
 BASE=http://127.0.0.1:8080 bash scripts/http_replay.sh
+
+# 赛后奖金结算：规格测试 / 叙事演示 / HTTP 全链路（自起服+重启）
+python3 -I scripts/settlement_tests.py
+python3 -I scripts/settlement_demo.py
+bash scripts/settlement_http_replay.sh
 ```
+
+赛后奖金结算的完整规则、HTTP 接口与改榜对账流程见
+[`docs/settlement.md`](docs/settlement.md)。核心闭环：开立结算固定名单/赛段/
+名次奖金（池=奖金之和）→ 赛务发布带签认依据快照的榜版（并列占连续名次、
+平分余分按 pid 升序 +1）→ 财务按有效榜版提交整批校验的付款批次（每行独立
+`PL######` 编号）→ 模拟银行分次乱序报整行到账/拒付 → 财务凭原到账行登记
+退回（受行未退额与可追收超额双限）→ `/api/settlements/<sid>/accounts`
+给出每人应得/在途/实付净额/尚需补发/可追收超额与奖金池实际可用额。
+所有写操作带 `request_id` 幂等编号，全局锁 + 单事务保证并发等价于某一完整
+顺序、失败不留半截数据，重启后可继续办理。样例演示了旧榜在途款改榜后到账、
+退回 3666 分入账后给新赢家补发 8166 分、最终 19000 分池全额结清。
 
 ## 目录
 
 ```
-app/db.py            SQLite schema 与连接（WAL，外键开启）
+app/db.py            SQLite schema 与连接（WAL，外键开启；含结算全部表）
 app/timing.py        整数差分约束求解器（Bellman-Ford 求上下界/可行性/见证）
 app/adjudication.py  到访合并、顺序匹配 DFS、改道路由分支、成绩确认与中止裁定
-app/server.py        http.server 入口、全局裁定锁、REST 接口
+app/settlement.py    赛后奖金结算：榜版排名/平分余分、批次校验、回执、退回、账户
+app/server.py        http.server 入口、全局锁、request_id 幂等、REST 接口
 app/main.py          命令行启动
+docs/settlement.md   赛后奖金结算操作手册（接口、规则、改榜对账流程、样例数值）
 scripts/demo.py      六场景可重放样例
 scripts/spec_tests.py 规格专项测试
 scripts/http_replay.sh curl 重放样例
+scripts/settlement_tests.py 结算规格测试（8 组，含并发/重启/HTTP）
+scripts/settlement_demo.py 结算闭环进程内叙事演示
+scripts/settlement_http_replay.sh 结算 HTTP 全链路（自起服+重启断言）
 ```
 
 ## 领域规则与实现映射
@@ -81,10 +102,28 @@ scripts/http_replay.sh curl 重放样例
 | GET | `/api/visits?pid=` | 到访合并视图 |
 | GET | `/api/state` | 全量只读快照 |
 
+赛后奖金结算接口（写操作均须带 `request_id`，详见 [`docs/settlement.md`](docs/settlement.md)）：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/api/settlements` | 开立结算（固定名单、赛段、名次奖金；池=奖金和） |
+| GET | `/api/settlements` / `/api/settlements/{sid}` | 结算列表 / 配置与当前榜 |
+| POST | `/api/settlements/{sid}/boards` | 赛务发布一版奖金榜（快照留档） |
+| GET | `/api/settlements/{sid}/boards` / `/boards/{bid}` | 榜版列表 / 历史榜原样查回 |
+| GET | `/api/settlements/{sid}/accounts` | 每人应得/在途/净额/尚需补发/可追收 + 池可用 |
+| POST | `/api/settlements/{sid}/batches` | 财务按有效榜版提交付款批次（整批校验） |
+| GET | `/api/settlements/{sid}/batches` | 批次、行、回执与退回原记录 |
+| POST | `/api/bank-receipts` | 模拟银行回执：`{line_no,result:paid\|rejected}` |
+| GET | `/api/payment-lines/{line_no}` | 单行回执/退回明细 |
+| POST | `/api/refunds` | 登记实收退回（引用原到账行，双上限校验） |
+| GET | `/api/settlements/{sid}/refunds` | 退回记录 |
+
 ## 并发模型
 
 所有写操作与裁定在 `Api.global_lock` 内串行；SQLite 开 WAL 允许并发读。
 因此补证与确认并发时，按同一套裁定规则产生确定结果（见并发压力测试）。
+结算写操作还在同一事务内落 `write_request` 幂等台账：同号同内容重放取原结果、
+同号改内容 409；业务失败整体回滚，重启后 pending 行可继续办理。
 
 ## 整数性与无界变量
 

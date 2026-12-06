@@ -119,6 +119,162 @@ BEGIN
       AND route_name = NEW.route_name
       AND seg_index = NEW.seg_index;
 END;
+
+-- ===========================================================================
+-- 赛后奖金结算（所有金额单位均为“分”，非负整数；付款/退回金额必须为正）
+-- ===========================================================================
+
+-- 写操作请求编号幂等台账：(作用域, 请求编号) 唯一；同号同内容重放取原结果，
+-- 同号不同内容报冲突。
+CREATE TABLE IF NOT EXISTS write_request (
+    scope         TEXT NOT NULL,
+    request_id    TEXT NOT NULL,
+    body_hash     TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (scope, request_id)
+);
+
+-- 发号器（批次号 / 行号 / 退回号），在全局锁与事务内递增
+CREATE TABLE IF NOT EXISTS app_sequence (
+    name     TEXT PRIMARY KEY,
+    next_val INTEGER NOT NULL
+);
+
+-- 一场结算：开立时固定名单、路线、计奖赛段、名次奖金额与奖金池
+CREATE TABLE IF NOT EXISTS settlement (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    code             TEXT NOT NULL UNIQUE,          -- STL0001
+    name             TEXT NOT NULL,
+    route_name       TEXT NOT NULL,                 -- 沿用已有路线名
+    seg_indices      TEXT NOT NULL,                 -- JSON 数组，纳入计奖的赛段序号（固定）
+    rank_prizes      TEXT NOT NULL,                 -- JSON 对象 {"名次": 金额(分)}，未设名次按 0
+    pool_total       INTEGER NOT NULL,              -- 奖金池初始额 = 各名次奖金额之和
+    status           TEXT NOT NULL DEFAULT 'open',
+    current_board_id INTEGER,                       -- 当前有效榜版（最新发布）
+    request_id       TEXT,
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    CHECK (pool_total >= 0)
+);
+
+-- 结算固定参赛名单（开立后不再增减）
+CREATE TABLE IF NOT EXISTS settlement_participant (
+    settlement_id INTEGER NOT NULL REFERENCES settlement(id),
+    pid           INTEGER NOT NULL REFERENCES participant(pid),
+    position      INTEGER NOT NULL,                 -- 名单顺序
+    PRIMARY KEY (settlement_id, pid)
+);
+CREATE INDEX IF NOT EXISTS idx_stl_participant_pid
+    ON settlement_participant(pid);
+
+-- 每次明确发布一版奖金榜；同一结算至多一个 active（最新版），旧版 superseded
+CREATE TABLE IF NOT EXISTS board_version (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_id INTEGER NOT NULL REFERENCES settlement(id),
+    version_no    INTEGER NOT NULL,                -- 结算内从 1 递增
+    status        TEXT NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active','superseded')),
+    request_id    TEXT,
+    published_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (settlement_id, version_no)
+);
+CREATE INDEX IF NOT EXISTS idx_board_settlement
+    ON board_version(settlement_id, status);
+
+-- 榜内每名入榜选手的名次、总秒数、分得金额与签认依据快照（原样留档）
+CREATE TABLE IF NOT EXISTS board_entry (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id        INTEGER NOT NULL REFERENCES board_version(id),
+    settlement_id   INTEGER NOT NULL REFERENCES settlement(id),
+    pid             INTEGER NOT NULL REFERENCES participant(pid),
+    rank            INTEGER NOT NULL,              -- 并列共用名次（并列组起始名次）
+    rank_end        INTEGER NOT NULL,             -- 并列组占用的连续末位名次
+    group_size      INTEGER NOT NULL,              -- 并列人数
+    total_seconds   INTEGER NOT NULL,              -- 纳入赛段已确认时长之和
+    rank_prize_total INTEGER NOT NULL,             -- 本组占用名次的奖金额之和
+    base_amount     INTEGER NOT NULL,             -- 平分基数（分）
+    remainder       INTEGER NOT NULL,             -- 除不尽余分（< group_size）
+    remainder_bonus INTEGER NOT NULL DEFAULT 0,    -- 余分 +1 标记
+    amount          INTEGER NOT NULL,              -- 最终应得（分）
+    alloc_detail    TEXT NOT NULL,                 -- JSON：名次奖金/平分/余分分配明细
+    basis           TEXT NOT NULL,                 -- JSON：所用现行赛段签认依据快照
+    UNIQUE (board_id, pid)
+);
+CREATE INDEX IF NOT EXISTS idx_board_entry_pid ON board_entry(pid);
+
+-- 发布时未入榜的名单内选手及原因（同样留档，便于追查）
+CREATE TABLE IF NOT EXISTS board_exclusion (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id      INTEGER NOT NULL REFERENCES board_version(id),
+    settlement_id INTEGER NOT NULL REFERENCES settlement(id),
+    pid           INTEGER NOT NULL REFERENCES participant(pid),
+    reason        TEXT NOT NULL,                  -- missing_certification / segment_not_confirmed
+    detail        TEXT NOT NULL,                   -- JSON：各赛段签认状态快照
+    UNIQUE (board_id, pid)
+);
+
+-- 财务付款批次：按某一榜版提交；出单后榜版/收款人/金额固定
+CREATE TABLE IF NOT EXISTS payment_batch (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_id INTEGER NOT NULL REFERENCES settlement(id),
+    batch_no      TEXT NOT NULL UNIQUE,            -- B0001
+    board_id      INTEGER NOT NULL REFERENCES board_version(id),
+    request_id    TEXT,
+    line_count    INTEGER NOT NULL,
+    total_amount  INTEGER NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    CHECK (line_count > 0),
+    CHECK (total_amount > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_batch_settlement ON payment_batch(settlement_id);
+
+-- 批次行：每行独立编号，供本地模拟银行回执引用
+CREATE TABLE IF NOT EXISTS payment_line (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id      INTEGER NOT NULL REFERENCES payment_batch(id),
+    settlement_id INTEGER NOT NULL REFERENCES settlement(id),
+    line_no       TEXT NOT NULL UNIQUE,            -- PL000001
+    seq           INTEGER NOT NULL,                -- 批次内序号
+    pid           INTEGER NOT NULL REFERENCES participant(pid),
+    amount        INTEGER NOT NULL CHECK (amount > 0),
+    board_id      INTEGER NOT NULL REFERENCES board_version(id),  -- 固定榜版
+    status        TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending','paid','rejected')),
+    result_at     TEXT,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (batch_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_line_settlement_status
+    ON payment_line(settlement_id, status);
+CREATE INDEX IF NOT EXISTS idx_line_pid ON payment_line(pid);
+
+-- 银行回执原记录（可分次、乱序、重复重报；重复同结果以 duplicate=1 留痕）
+CREATE TABLE IF NOT EXISTS bank_receipt (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    line_id    INTEGER NOT NULL REFERENCES payment_line(id),
+    request_id TEXT,
+    result     TEXT NOT NULL CHECK (result IN ('paid','rejected')),
+    bank_ref   TEXT,
+    duplicate  INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_receipt_line ON bank_receipt(line_id);
+
+-- 财务登记的实收退回（必须引用原到账行；金额为正，可分次）
+CREATE TABLE IF NOT EXISTS refund (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    refund_no     TEXT NOT NULL UNIQUE,            -- RF000001
+    settlement_id INTEGER NOT NULL REFERENCES settlement(id),
+    line_id       INTEGER NOT NULL REFERENCES payment_line(id),  -- 原到账行
+    pid           INTEGER NOT NULL REFERENCES participant(pid),
+    amount        INTEGER NOT NULL CHECK (amount > 0),
+    reason        TEXT,
+    request_id    TEXT,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_refund_settlement ON refund(settlement_id);
+CREATE INDEX IF NOT EXISTS idx_refund_line ON refund(line_id);
+CREATE INDEX IF NOT EXISTS idx_refund_pid ON refund(pid);
 """
 
 
@@ -139,6 +295,10 @@ class Database:
     def commit(self) -> None:
         with self.commit_lock:
             self.conn.commit()
+
+    def rollback(self) -> None:
+        with self.commit_lock:
+            self.conn.rollback()
 
     def close(self) -> None:
         with self.commit_lock:
