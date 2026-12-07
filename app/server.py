@@ -31,6 +31,22 @@
   POST /api/refunds                             登记实收退回：{line_no,amount}
   GET  /api/settlements/<sid>/refunds           退回记录
 
+接驳联程订位（时间为整场整数分钟；写操作须带 request_id，详见 docs/shuttle.md）：
+  POST /api/shuttles                           开立接驳场 {transfer_minutes}
+  GET  /api/shuttles                           场次列表
+  GET  /api/shuttles/<sid>                     全场快照
+  POST /api/shuttles/<sid>/buses               登记班车 {bus_no,seats,stops[]}
+  GET  /api/shuttles/<sid>/buses               班车停靠时刻
+  POST /api/shuttles/<sid>/estimates           更新未报站预计时刻 {updates[]}
+  POST /api/shuttles/<sid>/bookings            组订位 {group,size,origin,
+                                                 destination,earliest,latest}
+  GET  /api/shuttles/<sid>/bookings[/<no>]     预订/腿明细
+  POST /api/shuttles/<sid>/reports             依序报站 {bus_no,stop,
+                                                 actual_minute,boarded[],updates?}
+  GET  /api/shuttles/<sid>/groups[/<g>]        各组已乘/在乘/后续/待安置视图
+  GET  /api/shuttles/<sid>/capacity            各班各段剩余座位与占用者
+  GET  /api/shuttles/<sid>/ops                 连续 seq 办理顺序日志
+
 receipts 报文：
   {"participant": 名称或pid, "receipts":[
      {"device_key","local_time","control_code","visit_no","source_key",
@@ -56,6 +72,7 @@ from .adjudication import adjudicate_participant, reconcile_certifications
 from .settlement import (
     SettlementService, SettlementApiError, BadRequest, Conflict,
 )
+from .shuttle import ShuttleService
 
 
 class Api:
@@ -63,6 +80,7 @@ class Api:
         self.db = db
         self.global_lock = threading.RLock()
         self.settlement = SettlementService(db)
+        self.shuttle = ShuttleService(db)
 
     # ------------------------------------------------------------------ #
     # 写请求编号幂等包装：同 (scope, request_id) 同内容重放取原结果，
@@ -156,6 +174,68 @@ class Api:
     def stl_line(self, line_no: str) -> dict:
         with self.global_lock:
             return self.settlement.get_line(line_no)
+
+    # ---- 接驳联程订位 HTTP 入口（写，统一 request_id 幂等包装） ---------- #
+    def shl_open(self, body: dict) -> dict:
+        return self.settlement_write(
+            "POST /api/shuttles", body, self.shuttle.create_event)
+
+    def shl_register_bus(self, sid: int, body: dict) -> dict:
+        return self.settlement_write(
+            f"POST /api/shuttles/{sid}/buses", body,
+            lambda b: self.shuttle.register_bus(sid, b))
+
+    def shl_update_estimates(self, sid: int, body: dict) -> dict:
+        return self.settlement_write(
+            f"POST /api/shuttles/{sid}/estimates", body,
+            lambda b: self.shuttle.update_estimates(sid, b))
+
+    def shl_create_booking(self, sid: int, body: dict) -> dict:
+        return self.settlement_write(
+            f"POST /api/shuttles/{sid}/bookings", body,
+            lambda b: self.shuttle.create_booking(sid, b))
+
+    def shl_report(self, sid: int, body: dict) -> dict:
+        return self.settlement_write(
+            f"POST /api/shuttles/{sid}/reports", body,
+            lambda b: self.shuttle.report_stop(sid, b))
+
+    # ---- 接驳联程订位 HTTP 入口（读，均在全局锁内快照） ----------------- #
+    def shl_list(self) -> dict:
+        with self.global_lock:
+            return self.shuttle.list_events()
+
+    def shl_get(self, sid: int) -> dict:
+        with self.global_lock:
+            return self.shuttle.get_event(sid)
+
+    def shl_buses(self, sid: int) -> dict:
+        with self.global_lock:
+            return self.shuttle.list_buses(sid)
+
+    def shl_capacity(self, sid: int) -> dict:
+        with self.global_lock:
+            return self.shuttle.capacity(sid)
+
+    def shl_groups(self, sid: int) -> dict:
+        with self.global_lock:
+            return self.shuttle.list_groups(sid)
+
+    def shl_group(self, sid: int, token: str) -> dict:
+        with self.global_lock:
+            return self.shuttle.get_group(sid, token)
+
+    def shl_bookings(self, sid: int) -> dict:
+        with self.global_lock:
+            return self.shuttle.list_bookings(sid)
+
+    def shl_booking(self, sid: int, ref: str) -> dict:
+        with self.global_lock:
+            return self.shuttle.get_booking(sid, ref)
+
+    def shl_ops(self, sid: int) -> dict:
+        with self.global_lock:
+            return self.shuttle.list_ops(sid)
 
     # ------------------------------------------------------------------ #
     # 小工具
@@ -369,7 +449,10 @@ class Api:
                 "diversion", "receipt", "certification",
                 "settlement", "settlement_participant", "board_version",
                 "board_entry", "board_exclusion", "payment_batch",
-                "payment_line", "bank_receipt", "refund", "write_request")}
+                "payment_line", "bank_receipt", "refund", "write_request",
+                "shuttle_event", "shuttle_bus", "shuttle_stop",
+                "shuttle_group", "shuttle_booking", "shuttle_leg",
+                "shuttle_op")}
 
     @staticmethod
     def _public_verdict(verdict: dict, actions) -> dict:
@@ -424,6 +507,18 @@ class Handler(BaseHTTPRequestHandler):
             m_refunds = re.fullmatch(r"/api/settlements/(\d+)/refunds", path)
             m_line = re.fullmatch(r"/api/payment-lines/([A-Za-z0-9_-]+)", path)
 
+            # ---- 接驳联程订位路径模式（先具体后宽泛） ----
+            m_sh_booking = re.fullmatch(
+                r"/api/shuttles/(\d+)/bookings/([A-Za-z0-9_-]+)", path)
+            m_sh_group = re.fullmatch(
+                r"/api/shuttles/(\d+)/groups/([^/]+)", path)
+            m_sh_buses = re.fullmatch(r"/api/shuttles/(\d+)/buses", path)
+            m_sh_capacity = re.fullmatch(r"/api/shuttles/(\d+)/capacity", path)
+            m_sh_groups = re.fullmatch(r"/api/shuttles/(\d+)/groups", path)
+            m_sh_bookings = re.fullmatch(r"/api/shuttles/(\d+)/bookings", path)
+            m_sh_ops = re.fullmatch(r"/api/shuttles/(\d+)/ops", path)
+            m_sh_event = re.fullmatch(r"/api/shuttles/(\d+)", path)
+
             if path == "/api/health":
                 self._send(200, {"status": "ok"})
             elif path == "/api/verdict":
@@ -453,6 +548,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, api.stl_get(int(m_settlement.group(1))))
             elif m_line:
                 self._send(200, api.stl_line(m_line.group(1)))
+            # ---- 接驳联程订位只读接口 ----
+            elif path == "/api/shuttles":
+                self._send(200, api.shl_list())
+            elif m_sh_booking:
+                self._send(200, api.shl_booking(
+                    int(m_sh_booking.group(1)), m_sh_booking.group(2)))
+            elif m_sh_group:
+                self._send(200, api.shl_group(
+                    int(m_sh_group.group(1)), m_sh_group.group(2)))
+            elif m_sh_buses:
+                self._send(200, api.shl_buses(int(m_sh_buses.group(1))))
+            elif m_sh_capacity:
+                self._send(200, api.shl_capacity(int(m_sh_capacity.group(1))))
+            elif m_sh_groups:
+                self._send(200, api.shl_groups(int(m_sh_groups.group(1))))
+            elif m_sh_bookings:
+                self._send(200, api.shl_bookings(int(m_sh_bookings.group(1))))
+            elif m_sh_ops:
+                self._send(200, api.shl_ops(int(m_sh_ops.group(1))))
+            elif m_sh_event:
+                self._send(200, api.shl_get(int(m_sh_event.group(1))))
             else:
                 self._send(404, {"error": "unknown_endpoint", "path": path})
         except Exception as exc:  # 统一错误映射
@@ -492,6 +608,21 @@ class Handler(BaseHTTPRequestHandler):
                 result = api.stl_report_receipt(body)
             elif path == "/api/refunds":
                 result = api.stl_register_refund(body)
+            # ---- 接驳联程订位写接口（request_id 幂等包装在 Api 层） ----
+            elif path == "/api/shuttles":
+                result = api.shl_open(body)
+            elif re.fullmatch(r"/api/shuttles/\d+/buses", path):
+                sid = int(path.split("/")[3])
+                result = api.shl_register_bus(sid, body)
+            elif re.fullmatch(r"/api/shuttles/\d+/estimates", path):
+                sid = int(path.split("/")[3])
+                result = api.shl_update_estimates(sid, body)
+            elif re.fullmatch(r"/api/shuttles/\d+/bookings", path):
+                sid = int(path.split("/")[3])
+                result = api.shl_create_booking(sid, body)
+            elif re.fullmatch(r"/api/shuttles/\d+/reports", path):
+                sid = int(path.split("/")[3])
+                result = api.shl_report(sid, body)
             elif path in legacy_routes:
                 # 现有赛段签认等入口保持原行为；若带 request_id 则同样幂等
                 if isinstance(body, dict) and body.get("request_id"):

@@ -22,6 +22,11 @@ BASE=http://127.0.0.1:8080 bash scripts/http_replay.sh
 python3 -I scripts/settlement_tests.py
 python3 -I scripts/settlement_demo.py
 bash scripts/settlement_http_replay.sh
+
+# 接驳联程订位：规格测试（36 断言，含重启/并发/HTTP/最大规模）
+python3 -I scripts/shuttle_tests.py
+# 接驳 HTTP 可复跑示例（自起服务 + 中途重启，演示延误换车与原车座位保留到下车）
+bash scripts/shuttle_http_replay.sh
 ```
 
 赛后奖金结算的完整规则、HTTP 接口与改榜对账流程见
@@ -35,22 +40,38 @@ bash scripts/settlement_http_replay.sh
 顺序、失败不留半截数据，重启后可继续办理。样例演示了旧榜在途款改榜后到账、
 退回 3666 分入账后给新赢家补发 8166 分、最终 19000 分池全额结清。
 
+接驳联程订位的完整规则与 HTTP 手册见 [`docs/shuttle.md`](docs/shuttle.md)。
+核心闭环：开立接驳场（规定正整数换乘分钟）→ 登记 ≤12 班班车（唯一编号、
+座位数、≤6 个已有检查点顺序停靠与严格递增预计分钟，同班不重复停点）→
+以组为单位订位（人数/起终点/最早可上车/最迟到达，直达或一次换乘，
+按相邻段逐段整组占座，选预计最早到达、再按班号与站序决胜）→
+调度员更新未报站预计时刻、班车依序报站（实际分钟整场不倒退、名单为实到
+上车依据）→ 时刻/报站变化触发恢复：在乘组保留到原下车站的座位，只给余程
+断开组与此前待安置组按“最多安置数 → 原订位顺序 → 行程键”的精确字典序
+重新找车，找不到显示待安置并释放未乘座位。样例 `shuttle_http_replay.sh`
+演示 G1/G2 已上 B1 后前车延误，原 B2 断连、恢复改订 B3，而 B1 的 6 个座位
+一直保留到 B1 换乘站实际报站下车；脚本含真实重启与 80 余条断言。
+
 ## 目录
 
 ```
-app/db.py            SQLite schema 与连接（WAL，外键开启；含结算全部表）
+app/db.py            SQLite schema 与连接（WAL，外键开启；含结算/接驳全部表）
 app/timing.py        整数差分约束求解器（Bellman-Ford 求上下界/可行性/见证）
 app/adjudication.py  到访合并、顺序匹配 DFS、改道路由分支、成绩确认与中止裁定
 app/settlement.py    赛后奖金结算：榜版排名/平分余分、批次校验、回执、退回、账户
+app/shuttle.py       接驳联程订位：班车/段容量选路、报站状态机、延误恢复字典序分配
 app/server.py        http.server 入口、全局锁、request_id 幂等、REST 接口
 app/main.py          命令行启动
 docs/settlement.md   赛后奖金结算操作手册（接口、规则、改榜对账流程、样例数值）
+docs/shuttle.md      接驳联程订位手册（选路/报站/恢复规则、HTTP 接口、叙事样例）
 scripts/demo.py      六场景可重放样例
 scripts/spec_tests.py 规格专项测试
 scripts/http_replay.sh curl 重放样例
 scripts/settlement_tests.py 结算规格测试（8 组，含并发/重启/HTTP）
 scripts/settlement_demo.py 结算闭环进程内叙事演示
 scripts/settlement_http_replay.sh 结算 HTTP 全链路（自起服+重启断言）
+scripts/shuttle_tests.py 接驳规格测试（11 组 36 断言，含恢复优化/并发/重启/HTTP/性能）
+scripts/shuttle_http_replay.sh 接驳 HTTP 全链路（自起服+重启，延误换车座位保留叙事）
 ```
 
 ## 领域规则与实现映射
@@ -118,12 +139,31 @@ scripts/settlement_http_replay.sh 结算 HTTP 全链路（自起服+重启断言
 | POST | `/api/refunds` | 登记实收退回（引用原到账行，双上限校验） |
 | GET | `/api/settlements/{sid}/refunds` | 退回记录 |
 
+接驳联程订位接口（写操作均须带 `request_id`，详见 [`docs/shuttle.md`](docs/shuttle.md)）：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/api/shuttles` | 开立接驳场（`transfer_minutes` 正整数换乘预留） |
+| GET | `/api/shuttles` / `/api/shuttles/{sid}` | 场次列表 / 全场快照（班车·组·预订·日志） |
+| POST | `/api/shuttles/{sid}/buses` | 登记班车（唯一编号、座位数、≤6 个检查点顺序站与严格递增预计分钟） |
+| GET | `/api/shuttles/{sid}/buses` | 班车停靠时刻（预计/实际/报站状态） |
+| POST | `/api/shuttles/{sid}/estimates` | 更新未报站预计时刻（逐班严格递增校验，触发恢复） |
+| POST | `/api/shuttles/{sid}/bookings` | 以组订位（人数/起终点/最早可上车/最迟到达；选最早到达可行联程，无可行 409） |
+| GET | `/api/shuttles/{sid}/bookings` / `/bookings/{no}` | 全部预订 / 单预订腿明细 |
+| POST | `/api/shuttles/{sid}/reports` | 依序报站：实际分钟 + 整组实到上车预订号，可内联更新后续预计；触发下车/漏乘/恢复 |
+| GET | `/api/shuttles/{sid}/groups` / `/groups/{g}` | 各组已乘/在乘/后续订位/待安置与 `next_ride`（接下来在哪站坐哪辆车） |
+| GET | `/api/shuttles/{sid}/capacity` | 各班各相邻段剩余座位与占用者明细（已驶过段不可新订） |
+| GET | `/api/shuttles/{sid}/ops` | 场内连续 `seq` 的完整办理顺序日志（含每次恢复决策） |
+
 ## 并发模型
 
 所有写操作与裁定在 `Api.global_lock` 内串行；SQLite 开 WAL 允许并发读。
 因此补证与确认并发时，按同一套裁定规则产生确定结果（见并发压力测试）。
 结算写操作还在同一事务内落 `write_request` 幂等台账：同号同内容重放取原结果、
 同号改内容 409；业务失败整体回滚，重启后 pending 行可继续办理。
+接驳订位的写接口（开立/登记班车/时刻更新/订位/报站）走同一套全局锁、
+幂等台账与单事务包装；容量由 `planned/onboard` 腿按相邻段派生，
+时刻更新、报站与恢复座位调整在同一事务内一起守住容量，失败保留原结果。
 
 ## 整数性与无界变量
 

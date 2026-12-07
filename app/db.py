@@ -275,6 +275,147 @@ CREATE TABLE IF NOT EXISTS refund (
 CREATE INDEX IF NOT EXISTS idx_refund_settlement ON refund(settlement_id);
 CREATE INDEX IF NOT EXISTS idx_refund_line ON refund(line_id);
 CREATE INDEX IF NOT EXISTS idx_refund_pid ON refund(pid);
+
+-- ===========================================================================
+-- 接驳联程订位（定向步行赛分批搭车：班车 / 停靠点 / 组预订 / 行程腿 / 办理日志）
+-- 时间均为“整场相对分钟”整数；容量按“班车相邻停靠点之间的段”单独计算。
+-- ===========================================================================
+
+-- 一场接驳：开立时规定换乘预留正整数分钟；clock_minute 是整场办理顺序中
+-- 已接受实际到站分钟的不倒退水位（即“当前分钟”）。
+CREATE TABLE IF NOT EXISTS shuttle_event (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    code              TEXT NOT NULL UNIQUE,          -- SH0001
+    name              TEXT NOT NULL DEFAULT '',
+    transfer_minutes  INTEGER NOT NULL,               -- 同点换乘预留分钟（正整数）
+    clock_minute      INTEGER NOT NULL DEFAULT 0,     -- 实际分钟水位（办理顺序不倒退）
+    status            TEXT NOT NULL DEFAULT 'open',
+    request_id        TEXT,
+    created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    CHECK (transfer_minutes >= 1),
+    CHECK (clock_minute >= 0)
+);
+
+-- 班车：每场最多 12 班；bus_no 场内唯一（唯一编号），seats 为座位数
+CREATE TABLE IF NOT EXISTS shuttle_bus (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id    INTEGER NOT NULL REFERENCES shuttle_event(id),
+    bus_no      TEXT NOT NULL,
+    seats       INTEGER NOT NULL CHECK (seats > 0),
+    ord         INTEGER NOT NULL,                     -- 登记顺序
+    request_id  TEXT,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (event_id, bus_no)
+);
+CREATE INDEX IF NOT EXISTS idx_shbus_event ON shuttle_bus(event_id);
+
+-- 停靠点：按 position 顺序行驶；control 必须是已有 checkpoint；
+-- 同一班车不重复停靠同一检查点。est_minute 为预计到站分钟，
+-- actual_minute 非空表示已依序报站；report_seq 记录办理序号。
+CREATE TABLE IF NOT EXISTS shuttle_stop (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    bus_id        INTEGER NOT NULL REFERENCES shuttle_bus(id),
+    event_id      INTEGER NOT NULL REFERENCES shuttle_event(id),
+    position      INTEGER NOT NULL,                   -- 从 1 起
+    control_id    INTEGER NOT NULL REFERENCES control(id),
+    est_minute    INTEGER NOT NULL CHECK (est_minute >= 0),
+    actual_minute INTEGER,
+    report_seq    INTEGER,
+    reported_at   TEXT,
+    UNIQUE (bus_id, position),
+    UNIQUE (bus_id, control_id)
+);
+CREATE INDEX IF NOT EXISTS idx_shstop_event ON shuttle_stop(event_id);
+CREATE INDEX IF NOT EXISTS idx_shstop_bus_pos ON shuttle_stop(bus_id, position);
+CREATE INDEX IF NOT EXISTS idx_shstop_control ON shuttle_stop(control_id);
+
+-- 参赛组：以组为单位预订，size 为整组人数；ord 是原订位顺序（恢复 tie-break）。
+-- lifecycle: active=尚未到终点（含在乘/待安置过程）；arrived=已到终点；
+--            unplaced=最近一次恢复未能安置（仍参与后续恢复）。
+CREATE TABLE IF NOT EXISTS shuttle_group (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id           INTEGER NOT NULL REFERENCES shuttle_event(id),
+    code               TEXT NOT NULL,                 -- 组编号/名称（场内唯一）
+    size               INTEGER NOT NULL CHECK (size > 0),
+    origin_control_id  INTEGER NOT NULL REFERENCES control(id),
+    dest_control_id    INTEGER NOT NULL REFERENCES control(id),
+    earliest           INTEGER NOT NULL CHECK (earliest >= 0),  -- 最早可上车分钟
+    latest             INTEGER NOT NULL CHECK (latest >= 0),    -- 最迟到达分钟
+    ord                INTEGER NOT NULL,              -- 原订位顺序，从 1 起
+    lifecycle          TEXT NOT NULL DEFAULT 'active'
+                       CHECK (lifecycle IN ('active','arrived','unplaced')),
+    initial_booking_id INTEGER,
+    request_id         TEXT,
+    created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (event_id, code)
+);
+CREATE INDEX IF NOT EXISTS idx_shgroup_event_ord ON shuttle_group(event_id, ord);
+
+-- 预订（订位单）：初次订位 kind=initial；恢复安置产生 kind=recovery。
+-- 一个预订含 1~2 条行程腿（直达或一次换乘）；恢复单只含余程腿。
+CREATE TABLE IF NOT EXISTS shuttle_booking (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id      INTEGER NOT NULL REFERENCES shuttle_event(id),
+    booking_no    TEXT NOT NULL UNIQUE,               -- SB000001（全局唯一编号）
+    group_id      INTEGER NOT NULL REFERENCES shuttle_group(id),
+    kind          TEXT NOT NULL DEFAULT 'initial'
+                  CHECK (kind IN ('initial','recovery')),
+    recovery_seq  INTEGER,                            -- 触发恢复的办理序号
+    trigger       TEXT,                               -- estimate_update/report/bus_register
+    reason        TEXT,                               -- 断开原因（人类可读 + code）
+    request_id    TEXT,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_shbook_event ON shuttle_booking(event_id);
+CREATE INDEX IF NOT EXISTS idx_shbook_group ON shuttle_booking(group_id);
+
+-- 行程腿：一条腿 = 某班车从 board 站到 alight 站，覆盖其间每个相邻段，
+-- 每段都按 size 占座。status 生命周期：
+--   planned   已订未上车（占座）
+--   onboard   报站确认整组实到上车（继续占座至原下车站报站）
+--   alighted  原下车站报站，视为下车（释放本腿各段占座）
+--   missed    上车站报站但本组不在实到上车名单（未乘，释放占座）
+--   released  时刻/报站变化导致余程断开，恢复时释放的未乘腿（释放占座）
+CREATE TABLE IF NOT EXISTS shuttle_leg (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    booking_id          INTEGER NOT NULL REFERENCES shuttle_booking(id),
+    event_id            INTEGER NOT NULL REFERENCES shuttle_event(id),
+    group_id            INTEGER NOT NULL REFERENCES shuttle_group(id),
+    leg_seq             INTEGER NOT NULL,             -- 本预订内顺序，从 1 起
+    chain_seq           INTEGER NOT NULL,             -- 全组旅程全局顺序
+    bus_id              INTEGER NOT NULL REFERENCES shuttle_bus(id),
+    board_stop_id       INTEGER NOT NULL REFERENCES shuttle_stop(id),
+    alight_stop_id      INTEGER NOT NULL REFERENCES shuttle_stop(id),
+    board_position      INTEGER NOT NULL,
+    alight_position     INTEGER NOT NULL,
+    size                INTEGER NOT NULL CHECK (size > 0),
+    status              TEXT NOT NULL DEFAULT 'planned'
+                        CHECK (status IN ('planned','onboard','alighted','missed','released')),
+    rank_key            TEXT NOT NULL,                -- 选路排序键 JSON 快照
+    board_actual_minute INTEGER,
+    alight_actual_minute INTEGER,
+    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (booking_id, leg_seq),
+    CHECK (alight_position > board_position)
+);
+CREATE INDEX IF NOT EXISTS idx_shleg_bus_status ON shuttle_leg(bus_id, status);
+CREATE INDEX IF NOT EXISTS idx_shleg_group_chain ON shuttle_leg(group_id, chain_seq);
+CREATE INDEX IF NOT EXISTS idx_shleg_board_stop ON shuttle_leg(board_stop_id);
+CREATE INDEX IF NOT EXISTS idx_shleg_alight_stop ON shuttle_leg(alight_stop_id);
+
+-- 场内办理顺序日志：每次成功写操作一条，seq 即“一个完整办理顺序”的序号；
+-- detail_json 保存响应/恢复决策快照，供按顺序解释与对账。
+CREATE TABLE IF NOT EXISTS shuttle_op (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id    INTEGER NOT NULL REFERENCES shuttle_event(id),
+    seq         INTEGER NOT NULL,
+    op_type     TEXT NOT NULL,                         -- open/register_bus/update_estimates/create_booking/report
+    request_id  TEXT,
+    summary     TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (event_id, seq)
+);
 """
 
 
