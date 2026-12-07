@@ -47,6 +47,17 @@
   GET  /api/shuttles/<sid>/capacity            各班各段剩余座位与占用者
   GET  /api/shuttles/<sid>/ops                 连续 seq 办理顺序日志
 
+成绩播报（详见 docs/broadcast.md；赛务侧与屏端凭据接口分离）：
+  POST /api/broadcasts                         开通播报 {route_name,seg_indices[]}
+  GET  /api/broadcasts[/<bid>]                 播报列表/详情（赛务侧）
+  POST /api/broadcasts/<bid>/consents          登记同意与展示名
+  POST /api/broadcasts/<bid>/consents/withdraw 撤回同意
+  POST /api/broadcasts/<bid>/screens           开通屏幕，返回一次性凭据
+  GET  /api/broadcasts/<bid>/screens[/<sid>]   屏幕/页/投递对账（赛务侧）
+  GET  /api/screens/me                         屏端查自身进度（Bearer 凭据）
+  POST /api/screens/claim                      屏端领取差量页
+  POST /api/screens/confirm                    屏端整页确认 {page_no}
+
 receipts 报文：
   {"participant": 名称或pid, "receipts":[
      {"device_key","local_time","control_code","visit_no","source_key",
@@ -73,6 +84,7 @@ from .settlement import (
     SettlementService, SettlementApiError, BadRequest, Conflict,
 )
 from .shuttle import ShuttleService
+from .broadcast import BroadcastService, PageStaleError
 
 
 class Api:
@@ -81,6 +93,7 @@ class Api:
         self.global_lock = threading.RLock()
         self.settlement = SettlementService(db)
         self.shuttle = ShuttleService(db)
+        self.broadcast = BroadcastService(db)
 
     # ------------------------------------------------------------------ #
     # 写请求编号幂等包装：同 (scope, request_id) 同内容重放取原结果，
@@ -236,6 +249,86 @@ class Api:
     def shl_ops(self, sid: int) -> dict:
         with self.global_lock:
             return self.shuttle.list_ops(sid)
+
+    # ---- 成绩播报：赛务侧写（可选 request_id 幂等） -------------------- #
+    def bc_write(self, scope: str, body: dict, fn):
+        request_id = body.get("request_id") if isinstance(body, dict) else None
+        if isinstance(request_id, str) and request_id.strip():
+            return self.settlement_write(scope, body, fn)
+        with self.global_lock:
+            try:
+                result = fn(body)
+                self.db.commit()
+                return result
+            except Exception:
+                self.db.rollback()
+                raise
+
+    def bc_create(self, body: dict) -> dict:
+        return self.bc_write("POST /api/broadcasts", body,
+                             self.broadcast.create_broadcast)
+
+    def bc_register_consent(self, bid: int, body: dict) -> dict:
+        return self.bc_write(f"POST /api/broadcasts/{bid}/consents", body,
+                             lambda b: self.broadcast.register_consent(bid, b))
+
+    def bc_withdraw_consent(self, bid: int, body: dict) -> dict:
+        return self.bc_write(
+            f"POST /api/broadcasts/{bid}/consents/withdraw", body,
+            lambda b: self.broadcast.withdraw_consent(bid, b))
+
+    def bc_create_screen(self, bid: int, body: dict) -> dict:
+        return self.bc_write(f"POST /api/broadcasts/{bid}/screens", body,
+                             lambda b: self.broadcast.create_screen(bid, b))
+
+    # ---- 成绩播报：赛务侧读 ------------------------------------------- #
+    def bc_list(self) -> dict:
+        with self.global_lock:
+            return self.broadcast.list_broadcasts()
+
+    def bc_get(self, bid: int) -> dict:
+        with self.global_lock:
+            return self.broadcast.get_broadcast(bid)
+
+    def bc_screens(self, bid: int) -> dict:
+        with self.global_lock:
+            return self.broadcast.list_screens(bid)
+
+    def bc_screen_ops(self, bid: int, sid: int) -> dict:
+        with self.global_lock:
+            return self.broadcast.get_screen_ops(bid, sid)
+
+    # ---- 成绩播报：屏端凭据接口（每屏独立 token） ---------------------- #
+    def screen_me(self, headers) -> dict:
+        with self.global_lock:
+            screen = self.broadcast.authenticate_screen(headers)
+            return self.broadcast.screen_me(screen)
+
+    def screen_claim(self, headers, body: dict) -> dict:
+        with self.global_lock:
+            screen = self.broadcast.authenticate_screen(headers)
+            try:
+                result = self.broadcast.claim_page(screen, body)
+                self.db.commit()
+                return result
+            except Exception:
+                self.db.rollback()
+                raise
+
+    def screen_confirm(self, headers, body: dict) -> dict:
+        with self.global_lock:
+            screen = self.broadcast.authenticate_screen(headers)
+            try:
+                result = self.broadcast.confirm_page(screen, body)
+                self.db.commit()
+                return result
+            except PageStaleError:
+                # 服务已把过时页标记为 void；这个状态必须随 409 一起落库。
+                self.db.commit()
+                raise
+            except Exception:
+                self.db.rollback()
+                raise
 
     # ------------------------------------------------------------------ #
     # 小工具
@@ -452,7 +545,9 @@ class Api:
                 "payment_line", "bank_receipt", "refund", "write_request",
                 "shuttle_event", "shuttle_bus", "shuttle_stop",
                 "shuttle_group", "shuttle_booking", "shuttle_leg",
-                "shuttle_op")}
+                "shuttle_op", "broadcast_event", "broadcast_consent",
+                "broadcast_screen", "broadcast_page",
+                "broadcast_screen_row", "broadcast_row_delivery")}
 
     @staticmethod
     def _public_verdict(verdict: dict, actions) -> dict:
@@ -519,6 +614,12 @@ class Handler(BaseHTTPRequestHandler):
             m_sh_ops = re.fullmatch(r"/api/shuttles/(\d+)/ops", path)
             m_sh_event = re.fullmatch(r"/api/shuttles/(\d+)", path)
 
+            # ---- 成绩播报路径模式 ----
+            m_bc_screen_ops = re.fullmatch(
+                r"/api/broadcasts/(\d+)/screens/(\d+)", path)
+            m_bc_screens = re.fullmatch(r"/api/broadcasts/(\d+)/screens", path)
+            m_bc = re.fullmatch(r"/api/broadcasts/(\d+)", path)
+
             if path == "/api/health":
                 self._send(200, {"status": "ok"})
             elif path == "/api/verdict":
@@ -569,6 +670,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, api.shl_ops(int(m_sh_ops.group(1))))
             elif m_sh_event:
                 self._send(200, api.shl_get(int(m_sh_event.group(1))))
+            # ---- 成绩播报只读接口（赛务侧；屏端只有 /api/screens/*） ----
+            elif path == "/api/screens/me":
+                self._send(200, api.screen_me(self.headers))
+            elif path == "/api/broadcasts":
+                self._send(200, api.bc_list())
+            elif m_bc_screen_ops:
+                self._send(200, api.bc_screen_ops(
+                    int(m_bc_screen_ops.group(1)),
+                    int(m_bc_screen_ops.group(2))))
+            elif m_bc_screens:
+                self._send(200, api.bc_screens(int(m_bc_screens.group(1))))
+            elif m_bc:
+                self._send(200, api.bc_get(int(m_bc.group(1))))
             else:
                 self._send(404, {"error": "unknown_endpoint", "path": path})
         except Exception as exc:  # 统一错误映射
@@ -623,6 +737,23 @@ class Handler(BaseHTTPRequestHandler):
             elif re.fullmatch(r"/api/shuttles/\d+/reports", path):
                 sid = int(path.split("/")[3])
                 result = api.shl_report(sid, body)
+            # ---- 成绩播报：赛务开通/同意/撤回/屏幕凭据 ----
+            elif path == "/api/broadcasts":
+                result = api.bc_create(body)
+            elif re.fullmatch(r"/api/broadcasts/\d+/consents/withdraw", path):
+                bid = int(path.split("/")[3])
+                result = api.bc_withdraw_consent(bid, body)
+            elif re.fullmatch(r"/api/broadcasts/\d+/consents", path):
+                bid = int(path.split("/")[3])
+                result = api.bc_register_consent(bid, body)
+            elif re.fullmatch(r"/api/broadcasts/\d+/screens", path):
+                bid = int(path.split("/")[3])
+                result = api.bc_create_screen(bid, body)
+            # ---- 成绩播报：屏端凭独立凭据领页/确认 ----
+            elif path == "/api/screens/claim":
+                result = api.screen_claim(self.headers, body)
+            elif path == "/api/screens/confirm":
+                result = api.screen_confirm(self.headers, body)
             elif path in legacy_routes:
                 # 现有赛段签认等入口保持原行为；若带 request_id 则同样幂等
                 if isinstance(body, dict) and body.get("request_id"):

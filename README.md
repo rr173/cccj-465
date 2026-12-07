@@ -27,6 +27,11 @@ bash scripts/settlement_http_replay.sh
 python3 -I scripts/shuttle_tests.py
 # 接驳 HTTP 可复跑示例（自起服务 + 中途重启，演示延误换车与原车座位保留到下车）
 bash scripts/shuttle_http_replay.sh
+
+# 成绩播报 HTTP 可复跑示例（撤回卡在发页/确认之间，两屏按各自进度收敛，含重启与签认中止）
+bash scripts/broadcast_http_replay.sh
+# 成绩播报协议专项测试（同意编号、作废纠正、分页合并、重启凭据、中止不上屏）
+python3 -I scripts/broadcast_tests.py
 ```
 
 赛后奖金结算的完整规则、HTTP 接口与改榜对账流程见
@@ -52,6 +57,19 @@ bash scripts/shuttle_http_replay.sh
 演示 G1/G2 已上 B1 后前车延误，原 B2 断连、恢复改订 B3，而 B1 的 6 个座位
 一直保留到 B1 换乘站实际报站下车；脚本含真实重启与 80 余条断言。
 
+成绩播报的完整规则与 HTTP 手册见 [`docs/broadcast.md`](docs/broadcast.md)。
+核心闭环：赛务开通播报并绑定已有路线/赛段 → 按选手登记公开展示名与同意
+（每次从未公开转为同意取得稳定的新 `PB######` 播报编号，撤回后再同意换号）
+→ 为每块空白计时屏签发独立凭据和每页行数上限 → 屏端凭凭据领取按公开键
+覆盖/删除的单调页，整页应用后确认；未确认页仍现行则重取同页，操作过时时
+旧页作废并由更大页号的纠正页抵消影响（即使旧页从未确认）→ 已确认画面
+继续求差量、同键多次变动合并、分页期间的签认/同意变化不漏键 → 撤回或
+签认中止只向曾领取该行的屏幕发删除，`suspended` 保留的旧秒数绝不上屏；
+服务重启后原凭据和页进度可继续。`scripts/broadcast_http_replay.sh` 演示
+Alina 撤回恰好卡在慢屏发页与确认之间，慢屏（1 行/页）只纠正领到的 A1，
+快屏（2 行/页）删除 A1/A2 后追完其余行，第三块未领取屏直接得到当前画面；
+脚本还真实重启并把 Bruno 两赛段裁定中止，验证旧秒数留赛务侧、三屏删除收敛。
+
 ## 目录
 
 ```
@@ -60,10 +78,12 @@ app/timing.py        整数差分约束求解器（Bellman-Ford 求上下界/可
 app/adjudication.py  到访合并、顺序匹配 DFS、改道路由分支、成绩确认与中止裁定
 app/settlement.py    赛后奖金结算：榜版排名/平分余分、批次校验、回执、退回、账户
 app/shuttle.py       接驳联程订位：班车/段容量选路、报站状态机、延误恢复字典序分配
+app/broadcast.py     成绩播报：同意编号、屏幕凭据、单调差量页、作废纠正与整页确认
 app/server.py        http.server 入口、全局锁、request_id 幂等、REST 接口
 app/main.py          命令行启动
 docs/settlement.md   赛后奖金结算操作手册（接口、规则、改榜对账流程、样例数值）
 docs/shuttle.md      接驳联程订位手册（选路/报站/恢复规则、HTTP 接口、叙事样例）
+docs/broadcast.md    成绩播报手册（公开键、屏端领页/确认、旧页作废纠正、复跑示例）
 scripts/demo.py      六场景可重放样例
 scripts/spec_tests.py 规格专项测试
 scripts/http_replay.sh curl 重放样例
@@ -72,6 +92,8 @@ scripts/settlement_demo.py 结算闭环进程内叙事演示
 scripts/settlement_http_replay.sh 结算 HTTP 全链路（自起服+重启断言）
 scripts/shuttle_tests.py 接驳规格测试（11 组 36 断言，含恢复优化/并发/重启/HTTP/性能）
 scripts/shuttle_http_replay.sh 接驳 HTTP 全链路（自起服+重启，延误换车座位保留叙事）
+scripts/broadcast_tests.py 成绩播报专项测试（同意编号/作废纠正/分页合并/重启/中止）
+scripts/broadcast_http_replay.sh 成绩播报 HTTP 全链路（撤回卡页间+两屏进度+重启+中止）
 ```
 
 ## 领域规则与实现映射
@@ -155,6 +177,23 @@ scripts/shuttle_http_replay.sh 接驳 HTTP 全链路（自起服+重启，延误
 | GET | `/api/shuttles/{sid}/capacity` | 各班各相邻段剩余座位与占用者明细（已驶过段不可新订） |
 | GET | `/api/shuttles/{sid}/ops` | 场内连续 `seq` 的完整办理顺序日志（含每次恢复决策） |
 
+成绩播报接口（完整手册见 [`docs/broadcast.md`](docs/broadcast.md)）：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/api/broadcasts` | 赛务开通播报（已有路线 + 要展示的赛段） |
+| GET | `/api/broadcasts` / `/api/broadcasts/{bid}` | 播报列表 / 配置、同意、屏幕与当前公开行 |
+| POST | `/api/broadcasts/{bid}/consents` | 按选手登记公开同意与展示名；连续同意沿用 `PB######` 编号 |
+| POST | `/api/broadcasts/{bid}/consents/withdraw` | 撤回选手当前同意 |
+| POST | `/api/broadcasts/{bid}/screens` | 为屏幕签发独立凭据与每页行数上限（明文仅返回一次） |
+| GET | `/api/broadcasts/{bid}/screens` / `/screens/{sid}` | 屏幕列表 / 页、确认画面与投递键对账 |
+| GET | `/api/screens/me` | 屏端凭 Bearer 凭据查页上限、已确认/待确认页号 |
+| POST | `/api/screens/claim` | 屏端领取差量页；同 pending 现行则重取同页，过时则发更大页号纠正页 |
+| POST | `/api/screens/confirm` | 整页应用后确认 `{page_no}`；重复确认已成功页幂等，void 页 409 |
+
+屏端页操作只有 `{"op":"upsert","key":...,"row":...}` 与
+`{"op":"delete","key":...}`；公开键不含 pid、姓名原值、回执或签认依据。
+
 ## 并发模型
 
 所有写操作与裁定在 `Api.global_lock` 内串行；SQLite 开 WAL 允许并发读。
@@ -164,6 +203,9 @@ scripts/shuttle_http_replay.sh 接驳 HTTP 全链路（自起服+重启，延误
 接驳订位的写接口（开立/登记班车/时刻更新/订位/报站）走同一套全局锁、
 幂等台账与单事务包装；容量由 `planned/onboard` 腿按相邻段派生，
 时刻更新、报站与恢复座位调整在同一事务内一起守住容量，失败保留原结果。
+成绩播报的赛务办理、屏端领页和确认也在同一全局锁内按已提交状态串行：
+页号、pending 唯一页、作废纠正和已确认画面在同一事务落库，因此撤回与
+领页/确认并发时不会重发被撤内容，重启后凭据、页号和确认进度均可接续。
 
 ## 整数性与无界变量
 

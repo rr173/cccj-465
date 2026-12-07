@@ -416,6 +416,117 @@ CREATE TABLE IF NOT EXISTS shuttle_op (
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     UNIQUE (event_id, seq)
 );
+
+-- ===========================================================================
+-- 成绩播报（出口计时屏：公开同意编号、按屏差量页、整页确认）
+-- ===========================================================================
+
+-- 一次播报开通：绑定一条已有路线和固定要展示的赛段序号。
+CREATE TABLE IF NOT EXISTS broadcast_event (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    code        TEXT NOT NULL UNIQUE,                 -- BC0001
+    name        TEXT NOT NULL DEFAULT '',
+    route_name  TEXT NOT NULL,
+    seg_indices TEXT NOT NULL,                        -- JSON 数组，如 [1,2]
+    status      TEXT NOT NULL DEFAULT 'open'
+                CHECK (status IN ('open','closed')),
+    request_id  TEXT,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- 选手的一次连续公开同意。从未公开转为 active 时发新的 broadcast_no；
+-- 同一 active episode 内改名/成绩变化都沿用该编号；撤回后置 withdrawn，
+-- 再次同意必须新建 episode 和新 broadcast_no。
+CREATE TABLE IF NOT EXISTS broadcast_consent (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    broadcast_id  INTEGER NOT NULL REFERENCES broadcast_event(id) ON DELETE CASCADE,
+    pid           INTEGER NOT NULL REFERENCES participant(pid),  -- 内部 ID，仅赛务侧
+    episode_no    INTEGER NOT NULL,                   -- 该播报内该选手第几次同意
+    broadcast_no  TEXT NOT NULL UNIQUE,               -- 屏端可见播报编号 PB000001
+    display_name  TEXT NOT NULL,                      -- 公开展示名（可不同于姓名原值）
+    status        TEXT NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active','withdrawn')),
+    request_id    TEXT,
+    granted_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    withdrawn_at  TEXT,
+    UNIQUE (broadcast_id, pid, episode_no)
+);
+CREATE INDEX IF NOT EXISTS idx_bc_consent_bc_pid
+    ON broadcast_consent(broadcast_id, pid, id);
+CREATE INDEX IF NOT EXISTS idx_bc_consent_active
+    ON broadcast_consent(broadcast_id, status);
+
+-- 每块计时屏独立凭据与每页行数上限；credential 明文只在创建响应中出现一次，
+-- 库里只保存 SHA-256 哈希，服务重启后原凭据仍可认证。
+CREATE TABLE IF NOT EXISTS broadcast_screen (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    broadcast_id     INTEGER NOT NULL REFERENCES broadcast_event(id) ON DELETE CASCADE,
+    name             TEXT NOT NULL DEFAULT '',
+    credential_hash  TEXT NOT NULL UNIQUE,
+    credential_prefix TEXT NOT NULL DEFAULT '',
+    page_size_limit  INTEGER NOT NULL CHECK (page_size_limit BETWEEN 1 AND 500),
+    confirmed_page_no INTEGER NOT NULL DEFAULT 0,     -- 已成功确认的最大页号
+    last_claim_at    TEXT,
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    status           TEXT NOT NULL DEFAULT 'active'
+                     CHECK (status IN ('active','disabled'))
+);
+CREATE INDEX IF NOT EXISTS idx_bc_screen_broadcast
+    ON broadcast_screen(broadcast_id);
+
+-- 每屏页号单调递增；同一屏至多一个 pending（部分唯一索引强制）。
+-- ops_json 中每项是 {"op":"upsert|delete","key":...,"row":...}。
+CREATE TABLE IF NOT EXISTS broadcast_page (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    screen_id          INTEGER NOT NULL REFERENCES broadcast_screen(id) ON DELETE CASCADE,
+    page_no            INTEGER NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'pending'
+                       CHECK (status IN ('pending','confirmed','void')),
+    ops_json           TEXT NOT NULL,
+    op_count           INTEGER NOT NULL CHECK (op_count >= 0),
+    ops_fingerprint    TEXT NOT NULL,
+    reason             TEXT NOT NULL DEFAULT 'initial', -- initial/correction
+    supersedes_page_no INTEGER,                       -- 本页纠正/取代的旧页号
+    void_reason        TEXT,
+    created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    claimed_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    confirmed_at       TEXT,
+    voided_at          TEXT,
+    UNIQUE (screen_id, page_no)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_broadcast_page_one_pending
+    ON broadcast_page(screen_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_bc_page_screen_status
+    ON broadcast_page(screen_id, status, page_no);
+
+-- 服务端记录的“该屏已整页确认后的画面”：active 保存公开行快照，
+-- tombstone 表示该公开键已确认删除。下一次无未确认页时从此处求差量。
+CREATE TABLE IF NOT EXISTS broadcast_screen_row (
+    screen_id   INTEGER NOT NULL REFERENCES broadcast_screen(id) ON DELETE CASCADE,
+    row_key     TEXT NOT NULL,
+    state       TEXT NOT NULL CHECK (state IN ('active','tombstone')),
+    row_json    TEXT,
+    page_no     INTEGER NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (screen_id, row_key)
+);
+
+-- 发页投递台账：只要某公开键的 upsert 被放进过某屏的页（即使该页随后作废、
+-- 从未确认），就可据此保证撤回删除只面向真正领过该行的屏幕。
+CREATE TABLE IF NOT EXISTS broadcast_row_delivery (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    screen_id        INTEGER NOT NULL REFERENCES broadcast_screen(id) ON DELETE CASCADE,
+    row_key          TEXT NOT NULL,
+    page_no          INTEGER NOT NULL,
+    op               TEXT NOT NULL CHECK (op IN ('upsert','delete')),
+    delivered_upsert INTEGER NOT NULL DEFAULT 0 CHECK (delivered_upsert IN (0,1)),
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (screen_id, row_key, page_no)
+);
+CREATE INDEX IF NOT EXISTS idx_bc_delivery_key
+    ON broadcast_row_delivery(row_key);
+CREATE INDEX IF NOT EXISTS idx_bc_delivery_screen
+    ON broadcast_row_delivery(screen_id, row_key);
 """
 
 
